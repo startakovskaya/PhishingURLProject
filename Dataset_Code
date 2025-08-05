@@ -1,0 +1,152 @@
+import pandas as pd
+import numpy as np
+import re
+import ipaddress
+from urllib.parse import urlparse
+from bs4 import BeautifulSoup
+import requests
+import tldextract
+from multiprocessing import Pool, cpu_count
+from tqdm import tqdm
+import warnings
+
+warnings.filterwarnings("ignore")
+tqdm.pandas()
+
+# File paths
+file1 = "PhiUSIIL_Phishing_URL_Dataset.csv"
+file2 = "StealthPhisher2025.csv"
+
+# Mapping columns from each dataset to standard names
+col_mapping1 = {
+    'URL': 'url',
+    'label': 'label'
+}
+
+col_mapping2 = {
+    'URL': 'url',
+    'Label': 'label'
+}
+
+# Standard feature list
+FEATURE_COLUMNS = [
+    'id', 'numdots', 'subdomainlevel', 'pathlevel', 'urllength', 'numdash', 'numdashinhostname',
+    'numunderscore', 'numquerycomponents', 'numampersand', 'numnumericchars', 'nohttps',
+    'randomstring', 'ipaddress', 'domaininpaths', 'hostnamelength', 'pathlength', 'querylength',
+    'numsensitivewords', 'embeddedbrandname', 'pctexthyperlinks', 'pctextresourceurls', 'extfavicon',
+    'insecureforms', 'relativeformaction', 'extformaction', 'pctnullselfredirecthyperlinks',
+    'frequentdomainnamemismatch', 'iframeorframe', 'subdomainlevelrt', 'urllengthrt',
+    'pctextresourceurlsrt', 'abnormalextformactionr', 'extmetascriptlinkrt',
+    'pctextnullselfredirecthyperlinksrt', 'class_label', 'url', 'label', 'domain_length',
+    'num_digits'
+]
+
+def load_and_normalize(path, col_mapping):
+    df = pd.read_csv(path)
+    df = df.rename(columns=col_mapping)
+    df = df[list(col_mapping.values())]
+    df = df.dropna(subset=["url", "label"])
+    df["label"] = df["label"].apply(lambda x: 1 if str(x).lower().strip() == "phishing" else 0)
+    return df
+
+# Helper
+def is_ip(address):
+    try:
+        ipaddress.ip_address(address)
+        return 1
+    except:
+        return 0
+
+# Feature extraction
+def compute_features(row):
+    url = row['url']
+    features = {}
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname or ""
+        path = parsed.path or ""
+        query = parsed.query or ""
+
+        ext = tldextract.extract(url)
+        subdomain = ext.subdomain
+        domain = ext.domain
+        suffix = ext.suffix
+
+        response = requests.get(url, timeout=10, headers={'User-Agent': 'Mozilla/5.0'})
+        soup = BeautifulSoup(response.text, 'html.parser')
+
+        all_text = soup.get_text().lower()
+        all_links = soup.find_all('a')
+        all_resources = soup.find_all(['img', 'script', 'link'])
+        forms = soup.find_all('form')
+
+        features.update({
+            'id': row.name,
+            'numdots': url.count('.'),
+            'subdomainlevel': subdomain.count('.') + (1 if subdomain else 0),
+            'pathlevel': path.count('/'),
+            'urllength': len(url),
+            'numdash': url.count('-'),
+            'numdashinhostname': hostname.count('-'),
+            'numunderscore': url.count('_'),
+            'numquerycomponents': query.count('&') + 1 if query else 0,
+            'numampersand': url.count('&'),
+            'numnumericchars': sum(c.isdigit() for c in url),
+            'nohttps': int(not url.startswith('https')),
+            'randomstring': int(bool(re.search(r'[a-zA-Z0-9]{8,}', hostname))),
+            'ipaddress': is_ip(hostname),
+            'domaininpaths': int(domain in path),
+            'hostnamelength': len(hostname),
+            'pathlength': len(path),
+            'querylength': len(query),
+            'numsensitivewords': sum(w in url.lower() for w in ['secure', 'account', 'login', 'signin', 'bank', 'update', 'ebayisapi']),
+            'embeddedbrandname': int(any(b in url.lower() for b in ['paypal', 'apple', 'google', 'amazon', 'bank', 'login'])),
+            'pctexthyperlinks': len(all_links) / (len(all_text.split()) + 1),
+            'pctextresourceurls': len(all_resources) / (len(all_text.split()) + 1),
+            'extfavicon': int(bool(soup.find('link', rel='icon'))),
+            'insecureforms': int(any(f.get('action', '').startswith('http:') for f in forms)),
+            'relativeformaction': int(any(f.get('action', '').startswith('/') for f in forms)),
+            'extformaction': int(any('http' in f.get('action', '') for f in forms)),
+            'pctnullselfredirecthyperlinks': sum(1 for a in all_links if a.get('href') in [None, '#', url]) / (len(all_links) + 1),
+            'frequentdomainnamemismatch': int(domain not in hostname),
+            'iframeorframe': int(bool(soup.find_all(['iframe', 'frame']))),
+            'subdomainlevelrt': subdomain.count('.') + 1 if subdomain else 0,
+            'urllengthrt': len(url),
+            'pctextresourceurlsrt': len(all_resources) / (len(all_text.split()) + 1),
+            'abnormalextformactionr': int(any(domain not in f.get('action', '') for f in forms if 'action' in f.attrs)),
+            'extmetascriptlinkrt': int(bool(soup.find(['meta', 'script', 'link']))),
+            'pctextnullselfredirecthyperlinksrt': sum(1 for a in all_links if a.get('href') in [None, '#', url]) / (len(all_links) + 1),
+            'class_label': row.get('label', -1),
+            'url': url,
+            'label': row.get('label', -1),
+            'domain_length': len(domain),
+            'num_digits': sum(c.isdigit() for c in domain),
+        })
+        return features
+    except:
+        return None  # Skip on any major exception
+
+# Wrapper for tqdm support with multiprocessing
+def compute_wrapper(row):
+    return compute_features(row)
+
+def process_dataset(df):
+    with Pool(processes=cpu_count()) as pool:
+        results = list(tqdm(pool.imap(compute_wrapper, [row for _, row in df.iterrows()]), total=len(df)))
+    # Filter out failed rows
+    results = [r for r in results if r is not None]
+    return pd.DataFrame(results)
+
+# === RUN ===
+if __name__ == "__main__":
+    print("Loading datasets...")
+    df1 = load_and_normalize(file1, col_mapping1)
+    df2 = load_and_normalize(file2, col_mapping2)
+    combined = pd.concat([df1, df2], ignore_index=True).drop_duplicates(subset="url")
+
+    print(f"Total URLs: {len(combined)}")
+    print("Extracting features...")
+    final_df = process_dataset(combined)
+
+    final_df.to_csv("final_phishing_dataset_merged.csv", index=False)
+    print("Saved as final_phishing_dataset_ merged.csv")
